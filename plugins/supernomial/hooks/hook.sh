@@ -5,8 +5,9 @@
 #   tool   : after each tool. The first time the chat passes the handover line, tell the agent once.
 # prompt and tool speak only where Supernomial's agent works in this chat (its instructions were fetched, read from the
 # transcript); elsewhere, and in cloud chats whose transcript is not on this machine, they stay silent.
+# "Full" is measured against the size at which this chat is compacted, which differs by model (23 Dec 2026; it was 1M for
+# every model, so on a smaller one the handover line never came). Sizes: Anthropic's help page on context windows.
 LIMIT=60
-WINDOW=1000000
 DIR="${CLAUDE_PLUGIN_ROOT}/hooks"
 IN=$(cat)
 field() { printf '%s' "$IN" | tr ',{}' '\n\n\n' | sed -n "s/^ *\"$1\" *: *\"\([^\"]*\)\".*/\1/p" | head -n 1; }
@@ -14,9 +15,30 @@ TP=$(field transcript_path); SID=$(field session_id); SRC=$(field source)
 MARK="${TMPDIR:-/tmp}/supernomial-handover-${SID:-none}"
 ours() { [ -n "$TP" ] && [ -f "$TP" ] && grep -q 'get_instructions' "$TP"; }
 num() { v=$(printf '%s' "$U" | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"); echo "${v:-0}"; }
+# the last answer of this chat itself: a team member's own answers, and the note that one has finished (it carries a "usage" too), are not it
+last() { tail -n 400 "$TP" | grep '"usage":{[^}]*"input_tokens"' | grep -v '"isSidechain":true' | tail -n 1; }
+window() {
+  M=$(last | grep -o '"model" *: *"claude-[^"]*"' | tail -n 1 | sed 's/.*"\(claude-[^"]*\)"/\1/; s/\[.*//; s/-20[0-9]\{6\}$//')
+  case "$M" in
+    claude-opus-4-6|claude-sonnet-4-*|claude-haiku-4-*) W=200000 ;;
+    claude-opus-*|claude-fable-*) W=1000000 ;;
+    *) W=500000 ;; # Sonnet 5 and Haiku 5; a model we do not know: rather early than never
+  esac
+  # the platform names the model's own size after a tool; a smaller one than ours wins, and is kept for the next message
+  S=$(printf '%s' "$IN" | tr ',{}' '\n\n\n' | sed -n 's/^ *"context_window_size" *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  if [ -n "$S" ]; then printf '%s' "$S" > "$MARK-window"; elif [ -f "$MARK-window" ]; then S=$(cat "$MARK-window"); fi
+  [ -n "$S" ] && [ "$S" -ge 100000 ] && [ "$S" -lt "$W" ] && W=$S
+  # Claude Code in the terminal compacts near 400,000 unless the person chose another size for this model
+  if [ "$CLAUDE_CODE_ENTRYPOINT" = "cli" ]; then
+    A=$(sed -n "/\"$M\"/,/}/p" "$HOME/.claude/settings.json" 2>/dev/null | sed -n 's/.*"autoCompactWindow" *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    A=${A:-400000}; [ "$A" -ge 100000 ] && [ "$A" -lt "$W" ] && W=$A
+  fi
+  echo "$W"
+}
 pct() {
-  U=$(tail -n 400 "$TP" | grep -o '"usage":{[^}]*}' | tail -n 1)
+  U=$(last | grep -o '"usage":{[^}]*"input_tokens"[^}]*}' | tail -n 1)
   [ -n "$U" ] || return 1
+  WINDOW=$(window)
   echo $(( ( $(num input_tokens) + $(num cache_creation_input_tokens) + $(num cache_read_input_tokens) ) * 100 / WINDOW ))
 }
 case "$1" in
@@ -34,6 +56,7 @@ case "$1" in
     printf '\n' ;;
   tool)
     ours || exit 0
+    [ -z "$(field agent_id)" ] || exit 0 # a tool of a team member: its size is not this chat's, and the note is for the main agent
     [ -f "$MARK" ] && exit 0
     P=$(pct) || exit 0
     if [ "$P" -ge "$LIMIT" ]; then
